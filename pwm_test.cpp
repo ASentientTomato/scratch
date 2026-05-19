@@ -2,66 +2,71 @@
 //
 // SCAMP5 PWM lighting variability test.
 //
-// Goal:
-//   Run many short explicit exposures on-chip, reduce each frame to a scalar
-//   brightness value, and only stream the scalar trace back to the host.
+// Intended use:
+//   - Replace one existing SCAMP example .cpp file with this.
+//   - Keep the example function name that scamp5_main.cpp expects.
+//   - Uncomment/call that example from scamp5_main.cpp as usual.
 //
-// Usage:
-//   1. Build/flash as an M0 SCAMP5 program.
-//   2. Open Scamp Host.
-//   3. Set "exposure us".
-//   4. Toggle "run burst".
-//   5. Read CV / peak-to-peak stats in the text log.
-//   6. Optionally enable "emit CSV" to dump the scalar trace to the text log.
+// What it does:
+//   1. Explicitly resets PIX.
+//   2. Waits exposure_us.
+//   3. Captures PIX into A/B using scamp5_get_image(B, A, gain).
+//      B = full-range image.
+//      A = half-range positive image.
+//   4. Shows A as a live diagnostic image.
+//   5. During a burst, reduces each capture to one scalar using
+//      scamp5_global_sum_fast(A).
+//   6. Sends the scalar trace and prints mean/std/CV/p2p.
 //
-// Notes:
-//   - exposure_us = 100  => 10,000 fps-equivalent exposure window
-//   - exposure_us = 1000 => 1,000 fps-equivalent exposure window
-//   - The actual burst period is exposure_us + chip/kernel/global-sum overhead.
-//   - That is fine for this test: the exposure window is what matters for
-//     photometric-stereo brightness variability.
+// Important:
+//   This is a diagnostic version. Once this works, we can swap the scalar
+//   measurement to a higher-resolution/global-sum method if needed.
 
 #include <vs_scamp5.hpp>
 #include <stdint.h>
 
 // -----------------------------------------------------------------------------
-// User-adjustable compile-time settings
+// Register aliases
+// -----------------------------------------------------------------------------
+
+using SCAMP5_PE::A;
+using SCAMP5_PE::B;
+
+// -----------------------------------------------------------------------------
+// Compile-time settings
 // -----------------------------------------------------------------------------
 
 static const int MAX_SAMPLES = 256;
 
-// If your Scamp Host line plot clips the trace, either reduce MAX_SAMPLES
-// or increase "vector_data_length" in host_config.json.
 static int16_t g_trace[MAX_SAMPLES];
 
 // -----------------------------------------------------------------------------
 // GUI state
 // -----------------------------------------------------------------------------
 
-static volatile int g_exposure_us = 100;   // 100 us = 10,000 fps-equivalent exposure
-static volatile int g_samples     = 256;
-static volatile int g_gap_us      = 0;     // optional idle gap between samples
+static volatile int g_exposure_us = 50000;   // start with 50 ms for debugging
+static volatile int g_samples     = 128;
+static volatile int g_gap_us      = 0;
+static volatile int g_gain        = 5;       // debug gain; valid range is usually 0..5
 static volatile int g_emit_csv    = 0;
 static volatile int g_run_burst   = 0;
+static volatile int g_live_view   = 1;
 
+// Displays
+static vs_handle g_image_display;
 static vs_handle g_trace_display;
 
 // -----------------------------------------------------------------------------
-// SCAMP5 kernels
+// SCAMP5 kernel: reset PIX
 // -----------------------------------------------------------------------------
 
 static scamp5_kernel k_reset_pix([] {
     using namespace scamp5_kernel_api;
-    respix();          // Explicitly clear PIX before a timed exposure.
-});
-
-static scamp5_kernel k_capture_to_A([] {
-    using namespace scamp5_kernel_api;
-    get_image(A);      // A := half-range image [0, 127], then reset PIX.
+    rpix();   // reset PIX / clear light integration
 });
 
 // -----------------------------------------------------------------------------
-// Small integer helpers
+// Small helpers
 // -----------------------------------------------------------------------------
 
 static int clamp_int(int x, int lo, int hi)
@@ -71,7 +76,6 @@ static int clamp_int(int x, int lo, int hi)
     return x;
 }
 
-// Integer sqrt for uint64_t, avoids relying on floating-point printf/libm.
 static uint32_t isqrt_u64(uint64_t x)
 {
     uint64_t op = x;
@@ -97,27 +101,98 @@ static uint32_t isqrt_u64(uint64_t x)
 
 static void post_fixed_2(const char *label, uint32_t x100)
 {
-    vs_post_text("%s%lu.%02lu",
-                 label,
-                 (unsigned long)(x100 / 100),
-                 (unsigned long)(x100 % 100));
+    vs_post_text(
+        "%s%lu.%02lu",
+        label,
+        (unsigned long)(x100 / 100),
+        (unsigned long)(x100 % 100)
+    );
 }
 
 static void post_percent_3(const char *label, uint32_t pct_x1000)
 {
-    vs_post_text("%s%lu.%03lu%%",
-                 label,
-                 (unsigned long)(pct_x1000 / 1000),
-                 (unsigned long)(pct_x1000 % 1000));
+    vs_post_text(
+        "%s%lu.%03lu%%",
+        label,
+        (unsigned long)(pct_x1000 / 1000),
+        (unsigned long)(pct_x1000 % 1000)
+    );
 }
 
 // -----------------------------------------------------------------------------
-// Core measurement
+// Explicit exposure capture
 // -----------------------------------------------------------------------------
 
-static void run_pwm_brightness_burst(uint32_t exposure_us, int n, uint32_t gap_us)
+static void capture_explicit_to_A(uint32_t exposure_us, int gain)
+{
+    gain = clamp_int(gain, 0, 5);
+
+    // Start a clean exposure.
+    scamp5_launch_kernel(k_reset_pix);
+
+    // Exposure window.
+    vs_wait(exposure_us);
+
+    // Capture current PIX exposure:
+    //   B = full range [-128, 127]
+    //   A = half range [0, 127]
+    //
+    // This also resets PIX after capture.
+    scamp5_get_image(B, A, gain);
+}
+
+static uint32_t measure_brightness_fast()
+{
+    // Approximate whole-plane brightness.
+    // Range is uint8_t-like, normally 0..255.
+    return (uint32_t)scamp5_global_sum_fast(A);
+}
+
+static void output_live_image()
+{
+    // Full-size AREG output. This is intentionally not used during the burst.
+    scamp5_output_image(A, g_image_display);
+}
+
+// -----------------------------------------------------------------------------
+// One-frame live diagnostic
+// -----------------------------------------------------------------------------
+
+static void run_one_live_frame()
+{
+    uint32_t exposure_us = (uint32_t)clamp_int(g_exposure_us, 1, 200000);
+    int gain = clamp_int(g_gain, 0, 5);
+
+    capture_explicit_to_A(exposure_us, gain);
+
+    uint8_t centre = scamp5_read_areg(A, 128, 128);
+    uint32_t fast  = measure_brightness_fast();
+
+    output_live_image();
+
+    // Do not spam the log every frame. This is only printed when live view is on
+    // and the frame loop runs; comment it out if too noisy.
+    static int counter = 0;
+    counter++;
+    if ((counter % 30) == 0) {
+        vs_post_text(
+            "LIVE exposure_us=%lu gain=%d centre=%u fast=%lu\n",
+            (unsigned long)exposure_us,
+            gain,
+            (unsigned int)centre,
+            (unsigned long)fast
+        );
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Burst measurement
+// -----------------------------------------------------------------------------
+
+static void run_pwm_brightness_burst(uint32_t exposure_us, int n, uint32_t gap_us, int gain)
 {
     n = clamp_int(n, 8, MAX_SAMPLES);
+    gain = clamp_int(gain, 0, 5);
 
     uint32_t min_v = 0xffffffffu;
     uint32_t max_v = 0;
@@ -125,34 +200,25 @@ static void run_pwm_brightness_burst(uint32_t exposure_us, int n, uint32_t gap_u
     uint64_t sumsq_v = 0;
 
     vs_post_text("\n--- PWM brightness burst ---\n");
-    vs_post_text("exposure_us=%lu, samples=%d, gap_us=%lu\n",
-                 (unsigned long)exposure_us,
-                 n,
-                 (unsigned long)gap_us);
+    vs_post_text(
+        "exposure_us=%lu, samples=%d, gap_us=%lu, gain=%d\n",
+        (unsigned long)exposure_us,
+        n,
+        (unsigned long)gap_us,
+        gain
+    );
 
-    // First execution compiles the kernels; do this before the timed burst.
-    scamp5_launch_kernel(k_reset_pix);
-    vs_wait(exposure_us);
-    scamp5_launch_kernel(k_capture_to_A);
-
-    // One extra discard sample to start from a clean, settled state.
-    scamp5_launch_kernel(k_reset_pix);
-    vs_wait(exposure_us);
-    scamp5_launch_kernel(k_capture_to_A);
-    (void)scamp5_global_sum_16(A, true);
+    // Warm-up / discard sample.
+    capture_explicit_to_A(exposure_us, gain);
+    (void)measure_brightness_fast();
 
     for (int i = 0; i < n; ++i) {
-        // Explicit exposure:
-        //   reset PIX -> wait exposure_us -> capture exposure into A
-        scamp5_launch_kernel(k_reset_pix);
-        vs_wait(exposure_us);
-        scamp5_launch_kernel(k_capture_to_A);
+        capture_explicit_to_A(exposure_us, gain);
 
-        // Whole-frame scalar brightness, calibrated to [0, 4080].
-        uint32_t v = scamp5_global_sum_16(A, true);
+        uint32_t v = measure_brightness_fast();
 
         if (v > 32767u) {
-            v = 32767u; // defensive; calibrated global_sum_16 should not exceed 4080
+            v = 32767u;
         }
 
         g_trace[i] = (int16_t)v;
@@ -163,24 +229,22 @@ static void run_pwm_brightness_burst(uint32_t exposure_us, int n, uint32_t gap_u
         sum_v += v;
         sumsq_v += ((uint64_t)v) * ((uint64_t)v);
 
-        // Optional inter-sample gap. This can help test phase sensitivity by
-        // changing the sampling period relative to the LED PWM period.
         if (gap_us > 0) {
             vs_wait(gap_us);
         }
     }
 
-    // Send vector trace to the line plot display.
+    // Show the final captured image after the burst.
+    output_live_image();
+
+    // Send scalar trace to the plot display.
     vs_post_set_channel(g_trace_display);
     vs_post_int16(g_trace, 1, n);
 
     // Fixed-point stats:
     //
-    // mean = sum / n
     // variance = E[x^2] - E[x]^2
     //          = (n * sumsq - sum^2) / n^2
-    //
-    // std_x100 = 100 * sqrt(variance)
     //
     uint64_t n_u = (uint64_t)n;
     uint64_t variance_num = n_u * sumsq_v - sum_v * sum_v;
@@ -202,10 +266,12 @@ static void run_pwm_brightness_burst(uint32_t exposure_us, int n, uint32_t gap_u
     uint32_t cv_pct_x1000  = (cv_ppm + 5u) / 10u;
     uint32_t p2p_pct_x1000 = (p2p_ppm + 5u) / 10u;
 
-    vs_post_text("min=%lu, max=%lu, range=%lu\n",
-                 (unsigned long)min_v,
-                 (unsigned long)max_v,
-                 (unsigned long)(max_v - min_v));
+    vs_post_text(
+        "min=%lu, max=%lu, range=%lu\n",
+        (unsigned long)min_v,
+        (unsigned long)max_v,
+        (unsigned long)(max_v - min_v)
+    );
 
     post_fixed_2("mean=", mean_x100);
     vs_post_text(", ");
@@ -216,14 +282,19 @@ static void run_pwm_brightness_burst(uint32_t exposure_us, int n, uint32_t gap_u
     post_percent_3("p2p/mean=", p2p_pct_x1000);
     vs_post_text("\n");
 
-    if (max_v > 4000u) {
-        vs_post_text("WARNING: brightness is close to global_sum_16 saturation. "
-                     "Reduce exposure or LED intensity.\n");
-    }
-
-    if (mean_x100 < 500u) {
-        vs_post_text("WARNING: mean brightness is very low. "
-                     "Increase exposure or LED intensity for a cleaner test.\n");
+    if (mean_x100 == 0) {
+        vs_post_text(
+            "WARNING: mean is zero. The capture path is still not seeing light.\n"
+            "Try exposure_us=100000, gain=5, torch directly at the sensor, and check the live image.\n"
+        );
+    } else if (max_v >= 250u) {
+        vs_post_text(
+            "WARNING: fast brightness is close to saturation. Reduce exposure, gain, or light intensity.\n"
+        );
+    } else if (mean_x100 < 500u) {
+        vs_post_text(
+            "WARNING: brightness is very low. Increase exposure, gain, or light intensity.\n"
+        );
     }
 
     if (g_emit_csv) {
@@ -238,50 +309,68 @@ static void run_pwm_brightness_burst(uint32_t exposure_us, int n, uint32_t gap_u
 }
 
 // -----------------------------------------------------------------------------
-// Main
+// Example entry point
 // -----------------------------------------------------------------------------
+//
+// IMPORTANT:
+// If your existing example function has a different name, rename this function
+// to match the name called from scamp5_main.cpp.
+//
+// For example, if scamp5_main.cpp calls:
+//
+//     example_4_image_thresholding();
+//
+// then this function must be:
+//
+//     void example_4_image_thresholding()
+//
+// I have used that name below because that is the example you mentioned.
 
-int main()
+void example_4_image_thresholding()
 {
-    vs_init();
-
     vs_gui_set_info(
-        "PWM brightness variability test\n"
-        "Set exposure_us, toggle run_burst, inspect CV and p2p/mean."
+        "PWM brightness variability test. "
+        "Use live view first. Then run burst and inspect mean/std/CV/p2p."
     );
 
-    g_trace_display = vs_gui_add_display("brightness trace", 0, 0, 2);
-    vs_gui_set_lineplot(g_trace_display, 0, 4096);
+    g_image_display = vs_gui_add_display("live A image", 0, 0, 2, "preset_raw");
 
-    vs_gui_add_slider_latched("exposure us", 20, 2000, g_exposure_us, &g_exposure_us);
+    g_trace_display = vs_gui_add_display("brightness trace", 0, 2, 2);
+    vs_gui_set_lineplot(g_trace_display, 0, 255, 0);
+
+    vs_gui_add_slider_latched("exposure us", 1, 200000, g_exposure_us, &g_exposure_us);
     vs_gui_add_slider_latched("samples", 8, MAX_SAMPLES, g_samples, &g_samples);
-    vs_gui_add_slider_latched("gap us", 0, 2000, g_gap_us, &g_gap_us);
+    vs_gui_add_slider_latched("gap us", 0, 20000, g_gap_us, &g_gap_us);
+    vs_gui_add_slider_latched("gain", 0, 5, g_gain, &g_gain);
+
+    vs_gui_add_switch("live view", true, &g_live_view);
     vs_gui_add_switch("emit CSV", false, &g_emit_csv);
     vs_gui_add_switch("run burst", false, &g_run_burst);
 
     vs_on_gui_connect([] {
         vs_gui_push_items();
-        vs_post_text("PWM brightness test ready.\n");
-        vs_post_text("Suggested first runs: exposure_us = 100, 200, 500, 1000.\n");
-        vs_post_text("Use constant-current light first as baseline, then PWM LED.\n");
+
+        vs_post_text("\nPWM brightness test ready.\n");
+        vs_post_text("Start with live view ON, exposure_us=50000, gain=5.\n");
+        vs_post_text("You should see a non-black live A image under a torch.\n");
+        vs_post_text("Then lower exposure_us to 1000, 500, 200, 100 and run bursts.\n");
+        vs_post_text("Scalar used for this diagnostic: scamp5_global_sum_fast(A), range roughly 0..255.\n");
     });
 
     while (1) {
-        // Required once per outer frame loop for host GUI interaction.
         vs_frame_loop_control();
 
         if (g_run_burst) {
-            // Local one-shot behaviour. The host switch may visually remain on,
-            // but this prevents repeated bursts unless the host sends a new update.
             g_run_burst = 0;
 
-            uint32_t exposure_us = (uint32_t)clamp_int(g_exposure_us, 1, 100000);
-            uint32_t gap_us      = (uint32_t)clamp_int(g_gap_us, 0, 100000);
+            uint32_t exposure_us = (uint32_t)clamp_int(g_exposure_us, 1, 200000);
+            uint32_t gap_us      = (uint32_t)clamp_int(g_gap_us, 0, 20000);
             int n                = clamp_int(g_samples, 8, MAX_SAMPLES);
+            int gain             = clamp_int(g_gain, 0, 5);
 
-            run_pwm_brightness_burst(exposure_us, n, gap_us);
+            run_pwm_brightness_burst(exposure_us, n, gap_us, gain);
+        } else if (g_live_view) {
+            run_one_live_frame();
         }
     }
-
-    return 0;
 }
